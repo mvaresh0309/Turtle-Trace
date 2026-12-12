@@ -10,18 +10,11 @@ from turtlesim.msg import Pose
 from geometry_msgs.msg import PoseStamped
 from turtlesim.srv import SetPen, TeleportAbsolute
 
+from collections import deque
+
 topic_listen1 = 'gui_publisher'
 topic_listen2 = '/turtle1/pose'
 topic_publish = '/turtle1/cmd_vel'
-
-
-pose_target = None
-initial_pose = None
-current_pose = None
-controlVel = Twist()
-
-prev_time = None
-current_time = None
 
 
 class TURTLE_PUBLISHER(Node):
@@ -40,11 +33,15 @@ class TURTLE_PUBLISHER(Node):
         self.pen_client.wait_for_service()
         self.teleport_client.wait_for_service()
 
+        # Trying out a FIFO based logic
+        self.points = deque()
+        self.initial_pose = None
+        self.current_pose = None
+        self.ready_to_draw = False
+
     def receive_callback(self, msg):
-        global initial_pose
-        global pose_target
-        if initial_pose is None:
-            initial_pose = msg
+        if self.initial_pose is None:
+            self.initial_pose = msg
             x = msg.pose.position.x
             y = msg.pose.position.y
             q = msg.pose.orientation
@@ -55,61 +52,51 @@ class TURTLE_PUBLISHER(Node):
                 TeleportAbsolute.Request(x=x, y=y, theta=theta))
             teleport_future.add_done_callback(self.enable_pen_callback)
         else:
-            pose_target = msg
-            self.control_loop(pose_target, current_pose)
+            self.points.append(msg)
 
     def enable_pen_callback(self, future):
         self.pen_client.call_async(SetPen.Request(r=255, g=255, b=255, width=3, off=0))
+        self.ready_to_draw = True
 
     def pose_callback(self, msg):
-        global current_pose
-        current_pose = msg
+        self.current_pose = msg
 
-    def control_loop(self, pose_target, current_pose):
+        # Run continously at 62Hz as soon as position update arrives
+        if self.ready_to_draw:
+            self.control_loop()
+
+    def control_loop(self):
         # pose_target is of PoseStamped Type, current_pose is of Pose type
         # controlVel is of Twist type
-        global prev_time
-        global current_time
-        global delta
-        current_time = Time.from_msg(pose_target.header.stamp)
+        controlVel = Twist()
 
-        target = pose_target.pose
+        # Stop if all queued points are done scenes
+        if not self.points or self.current_pose is None:
+            self.pub.publish(controlVel)
+            return
+        target = self.points[0].pose
         distance = math.hypot(
-            target.position.x - current_pose.x,
-            target.position.y - current_pose.y
+            target.position.x - self.current_pose.x,
+            target.position.y - self.current_pose.y
         )
+
+        # If close enough, pop that point and move onto next
+        if distance < 0.08:
+            self.points.popleft()
+            return
         angle_to_target = math.atan2(
-            target.position.y - current_pose.y,
-            target.position.x - current_pose.x
+            target.position.y - self.current_pose.y,
+            target.position.x - self.current_pose.x
         )
-        yaw_diff = angle_to_target - current_pose.theta
+        yaw_diff = angle_to_target - self.current_pose.theta
         yaw_diff = math.atan2(math.sin(yaw_diff), math.cos(yaw_diff))
 
-        if prev_time is not None:
-            duration = current_time - prev_time
-            delta = duration.nanoseconds / 1e9
+        # Turn first until properly aligned, then drive FORWARD in that heading directin
+        if abs(yaw_diff) > 0.1:
+            controlVel.angular.z = max(-4.0, min(4.0, 4.0 * yaw_diff))  # Proportional to Error!!
         else:
-            prev_time = current_time
-            return
-        prev_time = current_time
-        if abs(yaw_diff) > 0.05:
-            if yaw_diff < 0:
-                controlVel.linear.x = 0.0
-                controlVel.linear.y = 0.0
-                controlVel.angular.z = -1.0
-            else:
-                controlVel.linear.x = 0.0
-                controlVel.linear.y = 0.0
-                controlVel.angular.z = 1.0
-        else:
-            controlVel.angular.z = 0.0
-            speed = 1.0
-            if abs(distance) < 0.05:
-                controlVel.linear.x = 0.0
-                controlVel.linear.y = 0.0
-            else:
-                controlVel.linear.x = speed
-                controlVel.linear.y = 0.0
+            controlVel.angular.z = 2.0 * yaw_diff  # Minor steering corrections..might remove
+            controlVel.linear.x = max(0.5, min(3.0, 3.0 * distance))
         self.pub.publish(controlVel)
 
 
